@@ -3,6 +3,7 @@ package com.khaled.rockstudio.record
 import android.Manifest
 import android.app.Activity
 import android.app.Notification
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.ContentValues
@@ -63,12 +64,16 @@ class ScreenRecordService : Service() {
     private var audioTrackIndex = -1
     private var expectAudioTrack = false
     private var startNanoTime = 0L
+    private var lastVideoPtsUs = -1L
+    private var lastAudioPtsUs = -1L
+    private var videoFrameCount = 0
 
     private val isRunning = AtomicBoolean(false)
     private val isStopping = AtomicBoolean(false)
     private var videoThread: Thread? = null
-    private var timerHandler = Handler(Looper.getMainLooper())
+    private val timerHandler = Handler(Looper.getMainLooper())
     private var elapsedSec = 0
+    private var recordingStartMs = 0L
 
     private val timerRunnable = object : Runnable {
         override fun run() {
@@ -123,7 +128,6 @@ class ScreenRecordService : Service() {
         val wantsInternal = (audioMode == AppSettings.AUDIO_INTERNAL || audioMode == AppSettings.AUDIO_BOTH) &&
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && hasMicPerm
 
-        // Start foreground service with EXACT permitted runtime types (Android 14/15 safe!)
         try {
             val notification = buildNotification("جاري تجهيز تسجيل الشاشة...")
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -141,7 +145,6 @@ class ScreenRecordService : Service() {
             return
         }
 
-        // Countdown (optional 3 seconds for entering PUBG)
         val useCountdown = AppSettings.isCountdownEnabled(this)
         if (useCountdown) {
             isRunning.set(false)
@@ -191,7 +194,6 @@ class ScreenRecordService : Service() {
             }
             mediaProjection = projection
 
-            // CRITICAL for Android 14+ (API 34): register callback BEFORE createVirtualDisplay!
             projection.registerCallback(object : MediaProjection.Callback() {
                 override fun onStop() {
                     super.onStop()
@@ -201,25 +203,22 @@ class ScreenRecordService : Service() {
                 }
             }, timerHandler)
 
-            // Resolve safe even video dimensions & bitrate for weak/mid/strong devices
             val (width, height, dpi) = computeVideoSize()
             val fps = AppSettings.getFps(this).coerceIn(24, 60)
             val quality = AppSettings.getQuality(this)
             val bitrate = computeBitrate(width, height, fps, quality)
 
-            // Prepare safe MediaStore (Android 10+) or Movies file (Android 9)
             if (!prepareOutputMuxer()) {
                 failAndStop("تعذر إنشاء ملف الفيديو — تأكد من توفر مساحة كافية على الهاتف")
                 return
             }
 
-            // Prepare hardware H.264 encoder with automatic safe retry at 720p/480p for older chipsets
             val encoderCreated = createVideoEncoder(width, height, fps, bitrate)
                 ?: createVideoEncoder(
                     makeEven((width * 2) / 3).coerceAtLeast(480),
                     makeEven((height * 2) / 3).coerceAtLeast(640),
-                    30,
-                    2_500_000
+                    24,
+                    1_800_000
                 )
             if (encoderCreated == null) {
                 failAndStop("معالج الفيديو في الجهاز لا يدعم هذه الدقة — جرّب دقة 480p")
@@ -243,14 +242,18 @@ class ScreenRecordService : Service() {
             )
 
             startNanoTime = System.nanoTime()
+            recordingStartMs = System.currentTimeMillis()
             elapsedSec = 0
+            videoFrameCount = 0
+            lastVideoPtsUs = -1L
+            lastAudioPtsUs = -1L
+
             synchronized(muxerLock) {
                 muxerStarted = false
                 videoTrackIndex = -1
                 audioTrackIndex = -1
             }
 
-            // Start dual audio mixer (Android 10+: internal + mic | Android 9: mic fallback)
             val audioBitrate = if (quality == AppSettings.QUALITY_LOW) 64_000 else 128_000
             val micGain = AppSettings.getMicGainPercent(this) / 100f
             val noiseGate = AppSettings.isNoiseGateEnabled(this)
@@ -297,7 +300,7 @@ class ScreenRecordService : Service() {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
                 setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
                 setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
                 }
@@ -373,8 +376,14 @@ class ScreenRecordService : Service() {
                 outputPfd = pfd
                 muxer = MediaMuxer(pfd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             } else {
-                val dir = VideoGalleryRepo.getLegacyOutputDir()
-                if (!dir.exists()) dir.mkdirs()
+                val publicMovies = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES)
+                val targetDir = File(publicMovies, VideoGalleryRepo.FOLDER_NAME)
+                if (!targetDir.exists()) targetDir.mkdirs()
+                val dir = if (targetDir.exists() && targetDir.canWrite()) {
+                    targetDir
+                } else {
+                    VideoGalleryRepo.getLegacyOutputDir().apply { if (!exists()) mkdirs() }
+                }
                 val file = File(dir, outputDisplayName)
                 outputLegacyFile = file
                 muxer = MediaMuxer(file.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
@@ -396,20 +405,58 @@ class ScreenRecordService : Service() {
             }
             val ready = videoTrackIndex >= 0 && (!expectAudioTrack || audioTrackIndex >= 0)
             if (ready) {
-                m.start()
-                muxerStarted = true
+                try {
+                    m.start()
+                    muxerStarted = true
+                } catch (_: Throwable) {
+                    muxerStarted = false
+                }
             }
         }
     }
 
     private fun writeSample(isVideo: Boolean, buffer: ByteBuffer, info: MediaCodec.BufferInfo) {
+        if (info.size <= 0) return
+        if ((info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) return
+
         synchronized(muxerLock) {
             val m = muxer ?: return
             if (!muxerStarted) return
             val trackIdx = if (isVideo) videoTrackIndex else audioTrackIndex
             if (trackIdx < 0) return
+
+            val safePtsUs = if (isVideo) {
+                val candidate = if (info.presentationTimeUs > 0L) {
+                    info.presentationTimeUs
+                } else {
+                    ((System.nanoTime() - startNanoTime).coerceAtLeast(0L)) / 1000L
+                }
+                val enforced = if (candidate <= lastVideoPtsUs) lastVideoPtsUs + 16_667L else candidate
+                lastVideoPtsUs = enforced
+                enforced
+            } else {
+                val candidate = if (info.presentationTimeUs > 0L) {
+                    info.presentationTimeUs
+                } else {
+                    ((System.nanoTime() - startNanoTime).coerceAtLeast(0L)) / 1000L
+                }
+                if (lastVideoPtsUs >= 0L && candidate > lastVideoPtsUs + 250_000L) return
+                val enforced = if (candidate <= lastAudioPtsUs) lastAudioPtsUs + 21_333L else candidate
+                lastAudioPtsUs = enforced
+                enforced
+            }
+
+            val safeInfo = MediaCodec.BufferInfo().apply {
+                set(info.offset, info.size, safePtsUs, info.flags)
+            }
+
             try {
-                m.writeSampleData(trackIdx, buffer, info)
+                buffer.position(safeInfo.offset)
+                buffer.limit(safeInfo.offset + safeInfo.size)
+                m.writeSampleData(trackIdx, buffer, safeInfo)
+                if (isVideo) {
+                    videoFrameCount++
+                }
             } catch (_: Throwable) {
             }
         }
@@ -424,14 +471,16 @@ class ScreenRecordService : Service() {
                 val outIdx = enc.dequeueOutputBuffer(info, 10_000L)
                 when {
                     outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
-                        // Safety fallback: if audio track never arrives after 1.5s, start video-only muxing
                         synchronized(muxerLock) {
                             if (!muxerStarted && videoTrackIndex >= 0 && expectAudioTrack &&
                                 System.currentTimeMillis() - formatWaitStart > 1500L
                             ) {
                                 expectAudioTrack = false
-                                muxer?.start()
-                                muxerStarted = true
+                                try {
+                                    muxer?.start()
+                                    muxerStarted = true
+                                } catch (_: Throwable) {
+                                }
                             }
                         }
                     }
@@ -441,8 +490,6 @@ class ScreenRecordService : Service() {
                     outIdx >= 0 -> {
                         val outBuf = enc.getOutputBuffer(outIdx)
                         if (outBuf != null && info.size > 0 && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
-                            outBuf.position(info.offset)
-                            outBuf.limit(info.offset + info.size)
                             writeSample(isVideo = true, outBuf, info)
                         }
                         enc.releaseOutputBuffer(outIdx, false)
@@ -451,7 +498,6 @@ class ScreenRecordService : Service() {
                 }
             }
 
-            // Drain EOS cleanly
             val enc = videoEncoder
             if (enc != null) {
                 try {
@@ -459,13 +505,11 @@ class ScreenRecordService : Service() {
                 } catch (_: Throwable) {
                 }
                 var eosAttempts = 0
-                while (eosAttempts < 25) {
+                while (eosAttempts < 30) {
                     val outIdx = enc.dequeueOutputBuffer(info, 10_000L)
                     if (outIdx >= 0) {
                         val outBuf = enc.getOutputBuffer(outIdx)
                         if (outBuf != null && info.size > 0 && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
-                            outBuf.position(info.offset)
-                            outBuf.limit(info.offset + info.size)
                             writeSample(isVideo = true, outBuf, info)
                         }
                         enc.releaseOutputBuffer(outIdx, false)
@@ -491,13 +535,21 @@ class ScreenRecordService : Service() {
             try {
                 audioMixer?.stopAndJoin()
                 audioMixer = null
-                videoThread?.join(2000L)
+                videoThread?.join(2500L)
                 videoThread = null
-                releaseMediaResources(finalizeSuccess = true)
-                RecordingStateBus.setIdle(
-                    lastSaved = outputDisplayName,
-                    message = "تم حفظ الفيديو في المعرض بنجاح ✓"
-                )
+
+                val durationMs = System.currentTimeMillis() - recordingStartMs
+                val hasEnoughFrames = videoFrameCount >= 3 && durationMs >= 500L
+                val savedOk = releaseMediaResources(finalizeSuccess = hasEnoughFrames)
+
+                if (savedOk) {
+                    RecordingStateBus.setIdle(
+                        lastSaved = outputDisplayName,
+                        message = "تم حفظ الفيديو في المعرض بنجاح ✓"
+                    )
+                } else {
+                    RecordingStateBus.setError("التسجيل كان قصيراً جداً أو لم يكتمل — أعد المحاولة لعدة ثوانٍ")
+                }
             } catch (_: Throwable) {
                 releaseMediaResources(finalizeSuccess = false)
                 RecordingStateBus.setError("حدث خطأ أثناء حفظ الفيديو")
@@ -520,7 +572,7 @@ class ScreenRecordService : Service() {
         stopSelf()
     }
 
-    private fun releaseMediaResources(finalizeSuccess: Boolean) {
+    private fun releaseMediaResources(finalizeSuccess: Boolean): Boolean {
         try {
             virtualDisplay?.release()
         } catch (_: Throwable) {
@@ -543,11 +595,14 @@ class ScreenRecordService : Service() {
         }
         inputSurface = null
 
+        var muxerStoppedCleanly = false
         synchronized(muxerLock) {
             if (muxerStarted) {
                 try {
                     muxer?.stop()
+                    muxerStoppedCleanly = true
                 } catch (_: Throwable) {
+                    muxerStoppedCleanly = false
                 }
             }
             try {
@@ -556,6 +611,8 @@ class ScreenRecordService : Service() {
             }
             muxer = null
             muxerStarted = false
+            videoTrackIndex = -1
+            audioTrackIndex = -1
         }
 
         try {
@@ -570,41 +627,50 @@ class ScreenRecordService : Service() {
         }
         mediaProjection = null
 
+        val shouldKeep = finalizeSuccess && muxerStoppedCleanly
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val uri = outputUri
             if (uri != null) {
-                if (finalizeSuccess) {
+                if (shouldKeep) {
                     val values = ContentValues().apply {
                         put(MediaStore.Video.Media.IS_PENDING, 0)
                     }
                     try {
                         contentResolver.update(uri, values, null, null)
+                        return true
                     } catch (_: Throwable) {
+                        return false
                     }
                 } else {
                     try {
                         contentResolver.delete(uri, null, null)
                     } catch (_: Throwable) {
                     }
+                    return false
                 }
             }
+            return false
         } else {
             val file = outputLegacyFile
             if (file != null) {
-                if (finalizeSuccess && file.exists()) {
+                if (shouldKeep && file.exists() && file.length() > 1024L) {
                     MediaScannerConnection.scanFile(
-                        this,
+                        applicationContext,
                         arrayOf(file.absolutePath),
                         arrayOf("video/mp4"),
                         null
                     )
-                } else if (!finalizeSuccess) {
+                    return true
+                } else {
                     try {
-                        file.delete()
+                        if (file.exists()) file.delete()
                     } catch (_: Throwable) {
                     }
+                    return false
                 }
             }
+            return false
         }
     }
 
@@ -632,7 +698,7 @@ class ScreenRecordService : Service() {
 
     private fun updateNotification(text: String) {
         try {
-            val nm = getSystemService(android.app.NotificationManager::class.java)
+            val nm = getSystemService(NotificationManager::class.java)
             nm?.notify(NOTIFICATION_ID, buildNotification(text))
         } catch (_: Throwable) {
         }
