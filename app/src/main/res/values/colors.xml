@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg_deep">#05070C</color>
+    <color name="bg_surface">#0C111E</color>
+    <color name="bg_card">#9E121828</color>
+    <color name="bg_card_solid">#121828</color>
+    <color name="glass_border">#22FFFFFF</color>
+    <color name="glass_border_gold">#66F5C65B</color>
+
+    <color name="gold">#F5C65B</color>
+    <color name="gold_bright">#FFE298</color>
+    <color name="gold_deep">#C78B1F</color>
+
+    <color name="cyan">#38BDF8</color>
+    <color name="cyan_bright">#7DD3FC</color>
+    <color name="emerald">#34D399</color>
+    <color name="danger">#FB7185</color>
+    <color name="danger_strong">#E11D48</color>
+
+    <color name="text_main">#F8FAFC</color>
+    <color name="text_sub">#A3B1C6</color>
+    <color name="text_muted">#6B7A93</color>
+</resources>
