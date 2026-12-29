@@ -152,7 +152,7 @@
                             android:layout_height="wrap_content"
                             android:layout_marginTop="2dp"
                             android:gravity="center"
-                            android:text="مسجل شاشة وألعاب PUBG بدون لاج مع زر عائم وصوت واضح"
+                            android:text="KHALED ABD EL MONIEM"
                             android:textColor="@color/text_sub"
                             android:textSize="13sp" />
 
@@ -883,16 +883,6 @@
                         android:textColor="#161105"
                         android:textSize="14sp"
                         android:textStyle="bold" />
-
-                    <TextView
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="14dp"
-                        android:gravity="center"
-                        android:lineSpacingExtra="4dp"
-                        android:text="✓ متوافق مع أندرويد 9 (Huawei Y6s) حتى أندرويد 15\n✓ يدعم معالجات arm64-v8a و armeabi-v7a\n✓ حماية R8 وتشفير النصوص والتحقق من التوقيع\n✓ مهيأ لـ Google Play Integrity API"
-                        android:textColor="@color/text_sub"
-                        android:textSize="12sp" />
                 </LinearLayout>
             </ScrollView>
         </FrameLayout>
